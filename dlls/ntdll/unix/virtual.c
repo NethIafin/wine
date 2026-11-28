@@ -97,6 +97,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(virtual);
 WINE_DECLARE_DEBUG_CHANNEL(module);
 WINE_DECLARE_DEBUG_CHANNEL(mem_areas);
+WINE_DECLARE_DEBUG_CHANNEL(gsstats);
 
 struct preload_info
 {
@@ -4597,6 +4598,56 @@ static struct
 } flipped_code_pages[FLIPPED_CODE_PAGES];
 static unsigned int flipped_code_pos; /* Ring. Next position is to be allocated */
 
+#define UNPATCHABLE_SECTION_SLOTS 16 /* How many sections we can mark as unpatchable. If we need more, just run with WINEGSNOPATCH */
+#define SECTION_CHAR_LEN 8 /* dot and 7 characters. Prefilled with 0x00. Dot is not required - so if no dot then it's 8.
+                              Does not support MinGW string const extended sections */
+
+static char unpatchable_section_names[UNPATCHABLE_SECTION_SLOTS][SECTION_CHAR_LEN];
+static int  unpatchable_section_count = -1; /* -1 means that we haven't filled names yet from the env var. Can't use 0 as we might have nothing */
+
+/***********************************************************************
+ *           read_list_of_unpatchable_sections
+ * unpatchable_sections_count is assumed to be -1 here
+ * We want to permit run anyways simply because at some point we might want to re-get the values
+ */
+static void read_list_of_unpatchable_sections( void )
+{
+    const char *str = getenv( "WINEGSPROTSECTIONS" );
+    unpatchable_section_count = 0;
+
+    if (!str) return;
+
+    while(*str && unpatchable_section_count < UNPATCHABLE_SECTION_SLOTS)
+    {
+        size_t len = strcspn( str, "," ); /* comma separated */
+
+        if (len > 0 && len <= SECTION_CHAR_LEN)
+        {
+            memset( unpatchable_section_names[unpatchable_section_count], 0, SECTION_CHAR_LEN ); /* clear */
+            memcpy( unpatchable_section_names[unpatchable_section_count], str, len ); /* and set */
+            unpatchable_section_count++;
+        }
+
+        str += len; /* skip ahead */
+        if (*str == ',') str++; /* skip comma */
+    }
+}
+
+/***********************************************************************
+ *           is_unpatchable_section
+ * checks if section should never be patched with GS patch and should just always drop with Segfault
+ */
+static BOOL is_unpatchable_section( const char *str )
+{
+    if (unpatchable_section_count == -1) read_list_of_unpatchable_sections();
+    for (int i = 0; i < unpatchable_section_count; i++)
+        if (memcmp( unpatchable_section_names[i], str, SECTION_CHAR_LEN) == 0)
+            return TRUE;
+
+    return FALSE;
+}
+
+
 /***********************************************************************
  *           is_flipped_code_page
  * Has this page reached retry limit.
@@ -4692,6 +4743,36 @@ enum patch_result virtual_patch_code( void *addr, const void *old_bytes, const v
         int uprot = get_unix_prot( vprot );
         if((uprot & (PROT_READ | PROT_WRITE | PROT_EXEC)) != (PROT_READ | PROT_EXEC))
             goto done;
+    }
+
+    if (view->protect & SEC_IMAGE)
+    {
+        IMAGE_DOS_HEADER *dos;
+        IMAGE_NT_HEADERS *nt;
+        IMAGE_SECTION_HEADER *sec;
+        UINT_PTR offset;
+        char *ptr = view->base;
+        BOOL section_found = FALSE;
+        dos = (IMAGE_DOS_HEADER *)ptr;
+        nt = (IMAGE_NT_HEADERS *)(ptr + dos->e_lfanew);
+        offset = (char *)addr - (char *)view->base;
+        sec = IMAGE_FIRST_SECTION( nt );
+
+        for (i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++)
+        {
+            if ((sec->VirtualAddress <= offset) &&
+                (sec->VirtualAddress + sec->Misc.VirtualSize > offset))
+            {
+                section_found = TRUE;
+                break;
+            }
+        }
+
+        if (section_found && is_unpatchable_section( (char *)sec->Name ))
+        {
+            TRACE_(gsstats)( "[GSR_WP] skipping patching protected section with name %.8s\n", (char *)sec->Name );
+            goto done;
+        }
     }
 
     /* check if another thread was faster */
