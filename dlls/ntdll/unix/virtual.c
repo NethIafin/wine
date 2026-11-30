@@ -2638,7 +2638,7 @@ static BOOL is_write_exec_disallowed( void *addr )
 {
     if (mprotect( addr, host_page_size, PROT_READ | PROT_WRITE | PROT_EXEC ))
     {
-        if (errno != EACCES) return FALSE;
+        if (errno != EACCES && errno != ENOTSUP) return FALSE;
         TRACE( "W^X detected, enabling workarounds\n" );
         return TRUE;
     }
@@ -5025,14 +5025,6 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
                 ret = STATUS_SUCCESS;
         }
     }
-#ifdef __OpenBSD__
-    /* code stub page that we just locked? retry */
-    else if (err == EXCEPTION_EXECUTE_FAULT)
-    {
-        if ((get_unix_prot( vprot ) & PROT_EXEC) && is_flipped_code_page( page ))
-            ret = STATUS_SUCCESS;
-    }
-#endif
     else if (err == EXCEPTION_EXECUTE_FAULT)
     {
         if (is_write_exec_fault( page, vprot ))
@@ -5040,6 +5032,11 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
             mprotect_range( page, host_page_size, 0, VPROT_WRITE | VPROT_WRITECOPY );
             ret = STATUS_SUCCESS;
         }
+#ifdef __OpenBSD__
+        /* code stub page that we just locked? retry */
+        else if ((get_unix_prot( vprot ) & PROT_EXEC) && is_flipped_code_page( page ))
+            ret = STATUS_SUCCESS;
+#endif
     }
     mutex_unlock( &virtual_mutex );
     rec->ExceptionCode = ret;
