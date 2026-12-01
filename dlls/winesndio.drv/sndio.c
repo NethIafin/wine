@@ -1140,6 +1140,40 @@ static NTSTATUS sndio_get_prop_value(void *args)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS sndio_midi_init(void *args)
+{
+    struct midi_init_params *params = args;
+
+    *params->err = DRV_FAILURE; /* no MIDI */
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS sndio_midi_out_message(void *args)
+{
+    struct midi_out_message_params *params = args;
+
+    params->notify->send_notify = FALSE;
+    *params->err = params->msg == MODM_GETNUMDEVS ? 0 : MMSYSERR_NOTSUPPORTED;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS sndio_midi_in_message(void *args)
+{
+    struct midi_in_message_params *params = args;
+
+    params->notify->send_notify = FALSE;
+    *params->err = params->msg == MIDM_GETNUMDEVS ? 0 : MMSYSERR_NOTSUPPORTED;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS sndio_midi_notify_wait(void *args)
+{
+    struct midi_notify_wait_params *params = args;
+
+    *params->quit = TRUE;
+    return STATUS_SUCCESS;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     sndio_not_implemented,
@@ -1173,11 +1207,11 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     sndio_is_started,
     sndio_get_prop_value,
     sndio_not_implemented,
+    sndio_midi_init,
     sndio_not_implemented,
-    sndio_not_implemented,
-    sndio_not_implemented,
-    sndio_not_implemented,
-    sndio_not_implemented,
+    sndio_midi_out_message,
+    sndio_midi_in_message,
+    sndio_midi_notify_wait,
     sndio_not_implemented,
 };
 
@@ -1579,6 +1613,62 @@ static NTSTATUS sndio_wow64_get_prop_value(void *args)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS sndio_wow64_midi_init(void *args)
+{
+    struct
+    {
+        PTR32 err;
+    } *params32 = args;
+    struct midi_init_params params =
+    {
+        .err = ULongToPtr(params32->err)
+    };
+    return sndio_midi_init(&params);
+}
+
+static NTSTATUS sndio_wow64_midi_message(void *args, UINT numdevs)
+{
+    struct
+    {
+        UINT dev_id;
+        UINT msg;
+        UINT user;
+        UINT param_1;
+        UINT param_2;
+        PTR32 err;
+        PTR32 notify;
+    } *params32 = args;
+    BOOL *send_notify = ULongToPtr(params32->notify);
+    UINT *err = ULongToPtr(params32->err);
+
+    *send_notify = FALSE;
+    *err = params32->msg == numdevs ? 0 : MMSYSERR_NOTSUPPORTED;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS sndio_wow64_midi_out_message(void *args)
+{
+    return sndio_wow64_midi_message(args, MODM_GETNUMDEVS);
+}
+
+static NTSTATUS sndio_wow64_midi_in_message(void *args)
+{
+    return sndio_wow64_midi_message(args, MIDM_GETNUMDEVS);
+}
+
+static NTSTATUS sndio_wow64_midi_notify_wait(void *args)
+{
+    struct
+    {
+        PTR32 quit;
+        PTR32 notify;
+    } *params32 = args;
+    BOOL *quit = ULongToPtr(params32->quit);
+
+    *quit = TRUE;
+    return STATUS_SUCCESS;
+}
+
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
 {
     sndio_wow64_process_attach,
@@ -1612,11 +1702,11 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     sndio_is_started,
     sndio_wow64_get_prop_value,
     sndio_not_implemented,
+    sndio_wow64_midi_init,
     sndio_not_implemented,
-    sndio_not_implemented,
-    sndio_not_implemented,
-    sndio_not_implemented,
-    sndio_not_implemented,
+    sndio_wow64_midi_out_message,
+    sndio_wow64_midi_in_message,
+    sndio_wow64_midi_notify_wait,
     sndio_not_implemented,
 };
 
