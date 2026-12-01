@@ -1140,20 +1140,232 @@ static NTSTATUS sndio_get_prop_value(void *args)
     return STATUS_SUCCESS;
 }
 
+static pthread_mutex_t midi_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct mio_hdl *midi_hdl;
+static MIDIOPENDESC midi_desc;
+static UINT midi_flags;
+static BYTE midi_status;
+
 static NTSTATUS sndio_midi_init(void *args)
 {
     struct midi_init_params *params = args;
 
-    *params->err = DRV_FAILURE; /* no MIDI */
+    *params->err = DRV_SUCCESS;
     return STATUS_SUCCESS;
+}
+
+static void midi_out_notify(struct notify_context *notify, WORD msg, UINT_PTR param_1)
+{
+    notify->send_notify = TRUE;
+    notify->dev_id = 0;
+    notify->msg = msg;
+    notify->param_1 = param_1;
+    notify->param_2 = 0;
+    notify->callback = midi_desc.dwCallback;
+    notify->flags = midi_flags;
+    notify->device = midi_desc.hMidi;
+    notify->instance = midi_desc.dwInstance;
+}
+
+static UINT midi_out_open(MIDIOPENDESC *desc, UINT flags, struct notify_context *notify)
+{
+    if(!desc)
+        return MMSYSERR_INVALPARAM;
+    if(midi_hdl)
+        return MMSYSERR_ALLOCATED;
+    if(flags & ~CALLBACK_TYPEMASK)
+        return MMSYSERR_INVALFLAG;
+
+    midi_hdl = mio_open(MIO_PORTANY, MIO_OUT, 0);
+    if(!midi_hdl){
+        WARN("Unable to open MIDI port\n");
+        return MIDIERR_NODEVICE;
+    }
+
+    midi_desc = *desc;
+    midi_flags = HIWORD(flags & CALLBACK_TYPEMASK);
+    midi_status = 0;
+    midi_out_notify(notify, MOM_OPEN, 0);
+    return MMSYSERR_NOERROR;
+}
+
+static UINT midi_out_close(struct notify_context *notify)
+{
+    if(!midi_hdl)
+        return MMSYSERR_ERROR;
+
+    mio_close(midi_hdl);
+    midi_hdl = NULL;
+    midi_out_notify(notify, MOM_CLOSE, 0);
+    return MMSYSERR_NOERROR;
+}
+
+static UINT midi_msg_len(BYTE status)
+{
+    switch(status >> 4){
+    case 0xc:
+    case 0xd:
+        return 2;
+    case 0xf:
+        return status == 0xf2 ? 3 : (status == 0xf1 || status == 0xf3) ? 2 : 1;
+    default:
+        return 3;
+    }
+}
+
+static UINT midi_out_data(UINT data)
+{
+    BYTE buf[3] = { data, data >> 8, data >> 16 };
+
+    if(!midi_hdl)
+        return MIDIERR_NODEVICE;
+
+    /* always send the status byte */
+    if(buf[0] & 0x80){
+        if(buf[0] < 0xf8)
+            midi_status = buf[0] < 0xf0 ? buf[0] : 0;
+        mio_write(midi_hdl, buf, midi_msg_len(buf[0]));
+    }else if(midi_status){
+        BYTE msg[3] = { midi_status, buf[0], buf[1] };
+        mio_write(midi_hdl, msg, midi_msg_len(midi_status));
+    }
+    return MMSYSERR_NOERROR;
+}
+
+static UINT midi_out_long_data(MIDIHDR *hdr, struct notify_context *notify)
+{
+    if(!midi_hdl)
+        return MIDIERR_NODEVICE;
+    if(!hdr || !hdr->lpData || !(hdr->dwFlags & MHDR_PREPARED))
+        return MIDIERR_UNPREPARED;
+    if(hdr->dwFlags & MHDR_INQUEUE)
+        return MIDIERR_STILLPLAYING;
+
+    mio_write(midi_hdl, hdr->lpData, hdr->dwBufferLength);
+    midi_status = 0;
+    hdr->dwFlags |= MHDR_DONE;
+    midi_out_notify(notify, MOM_DONE, (UINT_PTR)hdr);
+    return MMSYSERR_NOERROR;
+}
+
+static UINT midi_out_prepare(MIDIHDR *hdr, UINT hdr_size)
+{
+    if(hdr_size < offsetof(MIDIHDR, dwOffset) || !hdr || !hdr->lpData)
+        return MMSYSERR_INVALPARAM;
+    if(hdr->dwFlags & MHDR_PREPARED)
+        return MMSYSERR_NOERROR;
+
+    hdr->lpNext = 0;
+    hdr->dwFlags |= MHDR_PREPARED;
+    hdr->dwFlags &= ~(MHDR_DONE | MHDR_INQUEUE);
+    return MMSYSERR_NOERROR;
+}
+
+static UINT midi_out_unprepare(MIDIHDR *hdr, UINT hdr_size)
+{
+    if(hdr_size < offsetof(MIDIHDR, dwOffset) || !hdr || !hdr->lpData)
+        return MMSYSERR_INVALPARAM;
+    if(hdr->dwFlags & MHDR_INQUEUE)
+        return MIDIERR_STILLPLAYING;
+
+    hdr->dwFlags &= ~MHDR_PREPARED;
+    return MMSYSERR_NOERROR;
+}
+
+static UINT midi_out_get_devcaps(MIDIOUTCAPSW *caps, UINT size)
+{
+    static const WCHAR name[] = {'s','n','d','i','o',' ','M','I','D','I',0};
+    MIDIOUTCAPSW c = {0};
+
+    if(!caps)
+        return MMSYSERR_INVALPARAM;
+
+    c.wMid = 0xff;
+    c.wPid = 1;
+    c.vDriverVersion = 0x100;
+    memcpy(c.szPname, name, sizeof(name));
+    c.wTechnology = MOD_MIDIPORT;
+    c.wChannelMask = 0xffff;
+    memcpy(caps, &c, min(size, sizeof(c)));
+    return MMSYSERR_NOERROR;
+}
+
+static UINT midi_out_reset(void)
+{
+    BYTE msg[6];
+    unsigned int chn;
+
+    if(!midi_hdl)
+        return MIDIERR_NODEVICE;
+
+    /* all notes off, reset controllers */
+    for(chn = 0; chn < 16; chn++){
+        msg[0] = msg[3] = 0xb0 | chn;
+        msg[1] = 0x7b;
+        msg[4] = 0x79;
+        msg[2] = msg[5] = 0;
+        mio_write(midi_hdl, msg, sizeof(msg));
+    }
+    midi_status = 0;
+    return MMSYSERR_NOERROR;
 }
 
 static NTSTATUS sndio_midi_out_message(void *args)
 {
     struct midi_out_message_params *params = args;
+    UINT err;
 
     params->notify->send_notify = FALSE;
-    *params->err = params->msg == MODM_GETNUMDEVS ? 0 : MMSYSERR_NOTSUPPORTED;
+
+    if(params->dev_id){
+        *params->err = MMSYSERR_BADDEVICEID;
+        return STATUS_SUCCESS;
+    }
+
+    pthread_mutex_lock(&midi_lock);
+
+    switch(params->msg){
+    case DRVM_INIT:
+    case DRVM_EXIT:
+    case DRVM_ENABLE:
+    case DRVM_DISABLE:
+    case MODM_SETVOLUME:
+        err = MMSYSERR_NOERROR;
+        break;
+    case MODM_GETNUMDEVS:
+        err = 1;
+        break;
+    case MODM_GETDEVCAPS:
+        err = midi_out_get_devcaps((MIDIOUTCAPSW *)params->param_1, params->param_2);
+        break;
+    case MODM_OPEN:
+        err = midi_out_open((MIDIOPENDESC *)params->param_1, params->param_2, params->notify);
+        break;
+    case MODM_CLOSE:
+        err = midi_out_close(params->notify);
+        break;
+    case MODM_DATA:
+        err = midi_out_data(params->param_1);
+        break;
+    case MODM_LONGDATA:
+        err = midi_out_long_data((MIDIHDR *)params->param_1, params->notify);
+        break;
+    case MODM_PREPARE:
+        err = midi_out_prepare((MIDIHDR *)params->param_1, params->param_2);
+        break;
+    case MODM_UNPREPARE:
+        err = midi_out_unprepare((MIDIHDR *)params->param_1, params->param_2);
+        break;
+    case MODM_RESET:
+        err = midi_out_reset();
+        break;
+    default:
+        err = MMSYSERR_NOTSUPPORTED;
+    }
+
+    pthread_mutex_unlock(&midi_lock);
+
+    *params->err = err;
     return STATUS_SUCCESS;
 }
 
