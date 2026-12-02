@@ -1324,7 +1324,20 @@ static NTSTATUS sndio_is_started(void *args)
 
 static NTSTATUS sndio_get_prop_value(void *args)
 {
+    static const GUID PKEY_AudioEndpoint_GUID = {
+        0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}
+    };
     struct get_prop_value_params *params = args;
+    unsigned int chan;
+
+    /* winecfg shows quad without PhysicalSpeakers */
+    if(params->flow == eRender && IsEqualGUID(&params->prop->fmtid, &PKEY_AudioEndpoint_GUID) &&
+       params->prop->pid == 3 && sndio_probe(params->device, eRender, NULL, &chan)){
+        params->value->vt = VT_UI4;
+        params->value->ulVal = get_channel_mask(chan);
+        params->result = S_OK;
+        return STATUS_SUCCESS;
+    }
 
     params->result = E_NOTIMPL;
 
