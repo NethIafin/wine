@@ -750,7 +750,7 @@ static void sndio_check_stall(struct sndio_stream *stream)
             if(!stream->played_frames && stream->par.bufsz > queued)
                 frames = stream->par.bufsz - queued;
             else
-                frames = stream->par.round;
+                frames = (queued + stream->par.round - 1) / stream->par.round * stream->par.round;
             TRACE("stalled with %u frames queued, padding with %u frames\n", (UINT32)queued, frames);
             sndio_write_silence(stream, frames);
             stream->stall_ticks = 0;
