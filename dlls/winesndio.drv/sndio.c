@@ -74,6 +74,9 @@ struct sndio_stream
     UINT32 pad_owed_bytes;
     BYTE carry[SNDIO_MAX_CHANNELS * 4]; /* capture: start of an incomplete frame */
     UINT32 carry_bytes;
+    UINT32 bpf;                         /* render: bytes per frame sent to sndio */
+    BOOL dmix_on;                       /* render: mixed down to stereo */
+    float dmix[2][SNDIO_MAX_CHANNELS];
     UINT32 stall_ticks, stall_limit;
     unsigned int volume;
     REFERENCE_TIME period;
@@ -268,6 +271,106 @@ static UINT get_channel_mask(unsigned int channels)
     return 0;
 }
 
+enum { DMIX_LEFT, DMIX_RIGHT, DMIX_MONO };
+
+/* FL FR FC LFE BL BR FLC FRC BC SL SR TC TFL TFC TFR TBL TBC TBR */
+static const BYTE dmix_side[] =
+{
+    DMIX_LEFT, DMIX_RIGHT, DMIX_MONO, DMIX_MONO, DMIX_LEFT, DMIX_RIGHT,
+    DMIX_LEFT, DMIX_RIGHT, DMIX_MONO, DMIX_LEFT, DMIX_RIGHT, DMIX_MONO,
+    DMIX_LEFT, DMIX_MONO, DMIX_RIGHT, DMIX_LEFT, DMIX_MONO, DMIX_RIGHT,
+};
+
+/* 1 / sqrt(n) */
+static const float inv_sqrt[] =
+{
+    0.0f, 1.0f, 0.70710678f, 0.57735027f, 0.5f,
+    0.44721360f, 0.40824829f, 0.37796447f, 0.35355339f,
+};
+C_ASSERT(ARRAY_SIZE(inv_sqrt) == SNDIO_MAX_CHANNELS + 1);
+
+/* sndiod spreads extra channels round-robin, the center ends up on the left;
+ * out = (sum of its side + sum of mono / sqrt(2)) / sqrt(number of both) */
+static void sndio_init_downmix(struct sndio_stream *stream, const WAVEFORMATEX *fmt)
+{
+    const WAVEFORMATEXTENSIBLE *fmtex = (const WAVEFORMATEXTENSIBLE *)fmt;
+    BYTE side[SNDIO_MAX_CHANNELS];
+    DWORD mask = 0;
+    UINT32 c, o, pos = 0, count[2] = { 0, 0 };
+
+    if(fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE)
+        mask = fmtex->dwChannelMask;
+    if(!mask)
+        mask = get_channel_mask(fmt->nChannels);
+
+    for(c = 0; c < fmt->nChannels; c++, pos++){
+        while(pos < ARRAY_SIZE(dmix_side) && !(mask & (1u << pos)))
+            pos++;
+        side[c] = pos < ARRAY_SIZE(dmix_side) ? dmix_side[pos] : DMIX_MONO;
+        for(o = 0; o < 2; o++)
+            if(side[c] == o || side[c] == DMIX_MONO)
+                count[o]++;
+    }
+
+    for(c = 0; c < fmt->nChannels; c++)
+        for(o = 0; o < 2; o++){
+            if(side[c] == o)
+                stream->dmix[o][c] = inv_sqrt[count[o]];
+            else if(side[c] == DMIX_MONO)
+                stream->dmix[o][c] = inv_sqrt[2] * inv_sqrt[count[o]];
+            else
+                stream->dmix[o][c] = 0.0f;
+        }
+
+    stream->dmix_on = TRUE;
+    TRACE("downmixing %u channels (mask %#x) to stereo\n", fmt->nChannels, (unsigned int)mask);
+}
+
+static float s32_to_float(INT32 s)
+{
+    return s / 2147483648.0f;
+}
+
+static INT32 float_to_s32(float f)
+{
+    if(!(f == f))
+        return 0; /* NaN */
+    if(f >= 1.0f)
+        return 0x7fffffff;
+    if(f <= -1.0f)
+        return -0x7fffffff - 1;
+    return f * 2147483648.0f;
+}
+
+static float sndio_get_sample(const BYTE *p, UINT32 bits, BOOL is_float)
+{
+    INT32 s;
+    float f;
+
+    if(is_float){
+        memcpy(&f, p, sizeof(f));
+        return f;
+    }
+    switch(bits){
+    case 8:  s = (UINT32)(p[0] ^ 0x80) << 24; break;
+    case 16: s = (UINT32)p[0] << 16 | (UINT32)p[1] << 24; break;
+    case 24: s = (UINT32)p[0] << 8 | (UINT32)p[1] << 16 | (UINT32)p[2] << 24; break;
+    default: memcpy(&s, p, sizeof(s)); break;
+    }
+    return s32_to_float(s);
+}
+
+/* in sndio's format: as the application's, s32 for float */
+static void sndio_put_sample(BYTE *p, UINT32 bits, INT32 s)
+{
+    switch(bits){
+    case 8:  p[0] = (s >> 24) ^ 0x80; break;
+    case 16: p[0] = s >> 16; p[1] = s >> 24; break;
+    case 24: p[0] = s >> 8; p[1] = s >> 16; p[2] = s >> 24; break;
+    default: memcpy(p, &s, sizeof(s)); break;
+    }
+}
+
 /* sndio has no float: 32-bit float is converted to s32 */
 static HRESULT sndio_fmt_to_par(const WAVEFORMATEX *fmt, EDataFlow flow, struct sio_par *par,
                                 BOOL *is_float)
@@ -362,6 +465,7 @@ static NTSTATUS sndio_create_stream(void *args)
     WAVEFORMATEXTENSIBLE *fmtex;
     struct sndio_stream *stream;
     struct sio_par par;
+    unsigned int dev_chan;
     BOOL is_float;
     SIZE_T size;
     int nfds;
@@ -398,6 +502,14 @@ static NTSTATUS sndio_create_stream(void *args)
     if((int)stream->period_frames <= 0){
         params->result = E_INVALIDARG;
         goto exit;
+    }
+
+    stream->bpf = params->fmt->nBlockAlign;
+    if(params->flow == eRender && params->fmt->nChannels > 2 &&
+       sndio_probe(params->device, eRender, NULL, &dev_chan) && dev_chan == 2){
+        sndio_init_downmix(stream, params->fmt);
+        par.pchan = 2;
+        stream->bpf = 2 * params->fmt->wBitsPerSample / 8;
     }
 
     stream->hdl = sio_open(sndio_device_name(params->device),
@@ -553,7 +665,7 @@ static BOOL sndio_flush_owed(struct sndio_stream *stream)
 
 static void sndio_write_silence(struct sndio_stream *stream, UINT32 frames)
 {
-    const UINT32 bpf = stream->fmt->nBlockAlign;
+    const UINT32 bpf = stream->bpf;
     size_t todo = (size_t)frames * bpf, total = todo, chunk, n;
     BYTE buf[4096];
 
@@ -594,7 +706,7 @@ static void sndio_process_events(struct sndio_stream *stream)
 
 static void sndio_write_data(struct sndio_stream *stream)
 {
-    const UINT32 bpf = stream->fmt->nBlockAlign;
+    const UINT32 bpf = stream->bpf;
     UINT32 chunk_frames, done_frames;
     size_t todo, n;
     BYTE *buf;
@@ -619,7 +731,7 @@ static void sndio_write_data(struct sndio_stream *stream)
         buf = stream->local_buffer + stream->lcl_offs_frames * bpf;
 
         if(stream->mute)
-            silence_buffer(stream, buf, chunk_frames);
+            memset(buf, sndio_silence_byte(stream), chunk_frames * bpf);
 
         todo = (size_t)chunk_frames * bpf - stream->partial_bytes;
         n = sio_write(stream->hdl, buf + stream->partial_bytes, todo);
@@ -687,7 +799,7 @@ static void sndio_convert_s32(struct sndio_stream *stream, UINT32 offs_frames, U
         float f;
 
         memcpy(&s, p, sizeof(s));
-        f = s / 2147483648.0f;
+        f = s32_to_float(s);
         memcpy(p, &f, sizeof(f));
     }
 }
@@ -861,7 +973,7 @@ static NTSTATUS sndio_reset(void *args)
     }else{
         if(stream->partial_bytes){
             /* complete a half sent frame with silence */
-            stream->pad_owed_bytes = stream->fmt->nBlockAlign - stream->partial_bytes;
+            stream->pad_owed_bytes = stream->bpf - stream->partial_bytes;
             stream->partial_bytes = 0;
             stream->sent_frames++;
         }
@@ -895,7 +1007,7 @@ static NTSTATUS sndio_get_render_buffer(void *args)
 
     write_pos =
         (stream->lcl_offs_frames + stream->held_frames) % stream->bufsize_frames;
-    if(write_pos + frames > stream->bufsize_frames){
+    if(write_pos + frames > stream->bufsize_frames || stream->dmix_on){
         if(stream->tmp_buffer_frames < frames){
             if(stream->tmp_buffer){
                 size = 0;
@@ -955,16 +1067,32 @@ static void sndio_convert_float(struct sndio_stream *stream, UINT32 offs_frames,
             INT32 s;
 
             memcpy(&f, p, sizeof(f));
-            if(!(f == f))
-                s = 0; /* NaN */
-            else if(f >= 1.0f)
-                s = 0x7fffffff;
-            else if(f <= -1.0f)
-                s = -0x7fffffff - 1;
-            else
-                s = (INT32)(f * 2147483648.0f);
+            s = float_to_s32(f);
             memcpy(p, &s, sizeof(s));
         }
+    }
+}
+
+static void sndio_downmix(struct sndio_stream *stream, const BYTE *src, UINT32 frames)
+{
+    const UINT32 in = stream->fmt->nChannels, bits = stream->fmt->wBitsPerSample;
+    const UINT32 bps = bits / 8;
+    UINT32 pos = (stream->lcl_offs_frames + stream->held_frames) % stream->bufsize_frames;
+    UINT32 i, c;
+    float l, r, v;
+    BYTE *dst;
+
+    for(i = 0; i < frames; i++){
+        for(l = r = 0.0f, c = 0; c < in; c++, src += bps){
+            v = sndio_get_sample(src, bits, stream->is_float);
+            l += stream->dmix[0][c] * v;
+            r += stream->dmix[1][c] * v;
+        }
+        dst = stream->local_buffer + pos * stream->bpf;
+        sndio_put_sample(dst, bits, float_to_s32(l));
+        sndio_put_sample(dst + bps, bits, float_to_s32(r));
+        if(++pos == stream->bufsize_frames)
+            pos = 0;
     }
 }
 
@@ -998,13 +1126,16 @@ static NTSTATUS sndio_release_render_buffer(void *args)
     if(flags & AUDCLNT_BUFFERFLAGS_SILENT)
         silence_buffer(stream, buffer, written_frames);
 
-    if(stream->getbuf_last < 0)
-        sndio_wrap_buffer(stream, buffer, written_frames);
-
-    if(stream->is_float)
-        sndio_convert_float(stream,
-                (stream->lcl_offs_frames + stream->held_frames) % stream->bufsize_frames,
-                written_frames);
+    if(stream->dmix_on)
+        sndio_downmix(stream, buffer, written_frames);
+    else{
+        if(stream->getbuf_last < 0)
+            sndio_wrap_buffer(stream, buffer, written_frames);
+        if(stream->is_float)
+            sndio_convert_float(stream,
+                    (stream->lcl_offs_frames + stream->held_frames) % stream->bufsize_frames,
+                    written_frames);
+    }
 
     stream->held_frames += written_frames;
     stream->written_frames += written_frames;
