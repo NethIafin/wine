@@ -658,6 +658,7 @@ GSTREAMER_LIBS
 GSTREAMER_CFLAGS
 FFMPEG_LIBS
 FFMPEG_CFLAGS
+SNDIO_LIBS
 PULSE_LIBS
 PULSE_CFLAGS
 GETTEXTPO_LIBS
@@ -968,6 +969,7 @@ with_pthread
 with_pulse
 with_sane
 with_sdl
+with_sndio
 with_udev
 with_usb
 with_v4l2
@@ -1633,6 +1635,7 @@ enable_wineoss_drv
 enable_wineps_drv
 enable_wineps16_drv16
 enable_winepulse_drv
+enable_winesndio_drv
 enable_wineusb_sys
 enable_winevulkan
 enable_winewayland_drv
@@ -2703,6 +2706,7 @@ Optional Packages:
   --without-pulse         do not use PulseAudio sound support
   --without-sane          do not use SANE (scanner support)
   --without-sdl           do not use SDL
+  --without-sndio         do not use sndio sound support
   --without-udev          do not use udev (plug and play support)
   --without-usb           do not use the libusb library
   --without-v4l2          do not use v4l2 (video capture)
@@ -4543,6 +4547,13 @@ fi
 if test ${with_sdl+y}
 then :
   withval=$with_sdl;
+fi
+
+
+# Check whether --with-sndio was given.
+if test ${with_sndio+y}
+then :
+  withval=$with_sndio;
 fi
 
 
@@ -18643,6 +18654,74 @@ esac
 enable_winepulse_drv=${enable_winepulse_drv:-no}
 fi
 
+if test "x$with_sndio" != "xno"
+then
+    ac_fn_c_check_header_compile "$LINENO" "sndio.h" "ac_cv_header_sndio_h" "$ac_includes_default"
+if test "x$ac_cv_header_sndio_h" = xyes
+then :
+  { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for sio_open in -lsndio" >&5
+printf %s "checking for sio_open in -lsndio... " >&6; }
+if test ${ac_cv_lib_sndio_sio_open+y}
+then :
+  printf %s "(cached) " >&6
+else case e in #(
+  e) ac_check_lib_save_LIBS=$LIBS
+LIBS="-lsndio  $LIBS"
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+/* Override any GCC internal prototype to avoid an error.
+   Use char because int might match the return type of a GCC
+   builtin and then its argument prototype would still apply.
+   The 'extern "C"' is for builds by C++ compilers;
+   although this is not generally supported in C code supporting it here
+   has little cost and some practical benefit (sr 110532).  */
+#ifdef __cplusplus
+extern "C"
+#endif
+char sio_open (void);
+int
+main (void)
+{
+return sio_open ();
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  ac_cv_lib_sndio_sio_open=yes
+else case e in #(
+  e) ac_cv_lib_sndio_sio_open=no ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+LIBS=$ac_check_lib_save_LIBS ;;
+esac
+fi
+{ printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $ac_cv_lib_sndio_sio_open" >&5
+printf '%s\n' "$ac_cv_lib_sndio_sio_open" >&6; }
+if test "x$ac_cv_lib_sndio_sio_open" = xyes
+then :
+  SNDIO_LIBS="-lsndio"
+
+fi
+
+fi
+
+fi
+if test "x$ac_cv_lib_sndio_sio_open" != xyes
+then :
+  case "x$with_sndio" in
+  x)   as_fn_append wine_notices "|libsndio ${notice_platform}development files not found, sndio won't be supported." ;;
+  xno) ;;
+  *)   as_fn_error $? "libsndio ${notice_platform}development files not found, sndio won't be supported.
+This is an error since --with-sndio was requested." "$LINENO" 5 ;;
+esac
+enable_winesndio_drv=${enable_winesndio_drv:-no}
+fi
+
 if test "x$with_ffmpeg" != "xno";
 then
     rm -f conftest.err
@@ -19964,8 +20043,8 @@ fi
 
 
 
-if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv" = xnonononono -a \
-        "x$with_alsa$with_coreaudio$with_oss$with_pulse" != xnononono
+if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv$enable_winesndio_drv" = xnononononono -a \
+        "x$with_alsa$with_coreaudio$with_oss$with_pulse$with_sndio" != xnonononono
 then
     as_fn_append wine_warnings "|No sound system was found. Windows applications will be silent."
 fi
@@ -23269,6 +23348,7 @@ wine_fn_config_makefile dlls/wineoss.drv enable_wineoss_drv
 wine_fn_config_makefile dlls/wineps.drv enable_wineps_drv
 wine_fn_config_makefile dlls/wineps16.drv16 enable_wineps16_drv16
 wine_fn_config_makefile dlls/winepulse.drv enable_winepulse_drv
+wine_fn_config_makefile dlls/winesndio.drv enable_winesndio_drv
 wine_fn_config_makefile dlls/wineusb.sys enable_wineusb_sys
 wine_fn_config_makefile dlls/winevulkan enable_winevulkan
 wine_fn_config_makefile dlls/winewayland.drv enable_winewayland_drv
@@ -24593,6 +24673,7 @@ FREETYPE_LIBS = $FREETYPE_LIBS
 GETTEXTPO_LIBS = $GETTEXTPO_LIBS
 PULSE_CFLAGS = $PULSE_CFLAGS
 PULSE_LIBS = $PULSE_LIBS
+SNDIO_LIBS = $SNDIO_LIBS
 FFMPEG_CFLAGS = $FFMPEG_CFLAGS
 FFMPEG_LIBS = $FFMPEG_LIBS
 GSTREAMER_CFLAGS = $GSTREAMER_CFLAGS
@@ -25048,5 +25129,4 @@ IFS="$ac_save_IFS"
 printf '%s\n' "
 $as_me: Finished.  Do '${MAKE-make}' to compile Wine.
 " >&6
-
 
