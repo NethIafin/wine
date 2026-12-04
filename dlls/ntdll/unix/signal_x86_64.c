@@ -2982,6 +2982,8 @@ void signal_init_process( TEB *teb )
         cs32_sel = ldt_alloc_entry( ldt_make_cs32_entry() );
 #elif defined(__FreeBSD__)
         cs32_sel = GSEL(GUCODE32_SEL, SEL_UPL);
+#elif defined(__OpenBSD__)
+        fs32_sel = 0xbd; /* openBsD - any non zero int works */
 #endif
     }
 
