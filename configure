@@ -9744,6 +9744,12 @@ fi }
 
         case $host_os in
         openbsd*)
+            as_fn_append ${wine_arch}_EXTRACFLAGS " -D__WINE_OPENBSD_USE_CREF86"
+        ;;
+    esac
+
+        case $host_os in
+        openbsd*)
             { as_ac_var=`printf '%s\n' "ac_cv_${wine_arch}_cflags_-femulated-tls" | sed "$as_sed_sh"`
 { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether $CC supports -femulated-tls" >&5
 printf %s "checking whether $CC supports -femulated-tls... " >&6; }
@@ -25129,4 +25135,5 @@ IFS="$ac_save_IFS"
 printf '%s\n' "
 $as_me: Finished.  Do '${MAKE-make}' to compile Wine.
 " >&6
+
 

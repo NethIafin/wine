@@ -628,6 +628,13 @@ Please install mingw-w64, clang/llvm-dlltool/lld, or llvm-mingw.])
         ;;
     esac
 
+    dnl a different hint to use cref86cpu for the wow64 layer
+    case $host_os in
+        openbsd*)
+            AS_VAR_APPEND([${wine_arch}_EXTRACFLAGS],[" -D__WINE_OPENBSD_USE_CREF86"])
+        ;;
+    esac
+
     dnl In OpenBSD we don't want to work with %gs, so we can force all TLS code to be emulated using -femulated-tls
     case $host_os in
         openbsd*)
